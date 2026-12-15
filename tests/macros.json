@@ -1,0 +1,4 @@
+{"stored":[{"alias":"","visible":true,"disabledWhilePrinting":false,"color":"","categoryId":"cat-1","name":"ALREADY_THERE"},
+           {"alias":"x","visible":true,"disabledWhilePrinting":true,"color":"","categoryId":"cat-1","name":"MY_MACRO"}],
+ "categories":[{"id":"cat-1","name":"Mine"},{"id":"cat-2","name":"print"}],
+ "expanded":[1]}

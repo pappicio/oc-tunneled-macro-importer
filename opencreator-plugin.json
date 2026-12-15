@@ -1,0 +1,23 @@
+{
+  "id": "oc-tunneled-macro-importer",
+  "name": "OC Tunneled Macro Importer",
+  "version": "1.0.0",
+  "description": "Tunneled only: monitors a Fluidd macros.json and imports the macros into Fluidd and/or Mainsail on the SBC, with automatic categories.",
+  "author": "pappicio",
+  "homepage": "https://github.com/pappicio/oc-tunneled-macro-importer",
+  "startup": [
+    {
+      "name": "importer",
+      "exec": "scripts/start.sh",
+      "type": "service"
+    }
+  ],
+  "scripts": {
+    "install": "install.sh",
+    "update": "update.sh",
+    "uninstall": "uninstall.sh"
+  },
+  "requires": {
+    "modes": ["sbc"]
+  }
+}
