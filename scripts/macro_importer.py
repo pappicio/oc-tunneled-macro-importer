@@ -39,6 +39,7 @@ SOURCE_CANDIDATES = [
     os.path.join(DATA_DIR, "macros.json"),
     os.path.join(CONFIG_DIR, "macros.json"),
     os.path.join(os.path.dirname(CONFIG_DIR), "macros.json"),
+    os.path.join(HOME, "opencreator-tunnel", "pi", "fluidd", "macros.json"),   # changes with the OpenCreator updates
 ]
 # Where the web interfaces can be installed (also read from the nginx config).
 WEB_CANDIDATES = {

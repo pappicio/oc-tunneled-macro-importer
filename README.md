@@ -37,7 +37,7 @@ rebuild refills the automatic groups from scratch. Every write is preceded by a 
 
 | What | Looked for in (first found wins) |
 |---|---|
-| `macros.json` (optional) | `$OC_PLUGIN_DATA/macros.json`, `~/printer_data/config/macros.json`, `~/printer_data/macros.json` |
+| `macros.json` (optional) | `$OC_PLUGIN_DATA/macros.json`, `~/printer_data/config/macros.json`, `~/printer_data/macros.json`, `~/opencreator-tunnel/pi/fluidd/macros.json` |
 | Fluidd / Mainsail | `~/fluidd`, `~/mainsail`, `/var/www/...`, `/usr/share/nginx/...`, `root` lines of the nginx config |
 | Klipper config | `$OC_CONFIG_DIR`, else `~/printer_data/config` |
 | Klipper socket | `klippy_uds_address` in `moonraker.conf`, else `~/printer_data/comms/klippy.sock` |
