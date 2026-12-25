@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """OpenCreator Macro Importer for SBC (tunneled mode). Python port of the native SoC importer.
 
-  macro_importer.py daemon                       watch macros.json, import into Fluidd / Mainsail
-  macro_importer.py import FILE fluidd|mainsail  one-shot import
-  macro_importer.py force                        request a new import for every installed interface
+  macro_importer.py daemon                       regroup when Klipper restarts or macros.json changes
+  macro_importer.py plan [FILE]                  show the groups, write nothing
+  macro_importer.py import FILE fluidd|mainsail  one-shot import, FILE is the macros.json to use
+  macro_importer.py force                        rebuild the groups from scratch at the next cycle
   macro_importer.py where                        show the paths it would use
+
+The macros are the ones Klipper has loaded; macros.json only suggests their category.
 """
-import filecmp
+import copy
 import fcntl
 import glob
 import json
 import os
 import re
-import shutil
 import signal
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime
@@ -43,20 +46,26 @@ WEB_CANDIDATES = {
     "mainsail": [os.path.join(HOME, "mainsail"), "/var/www/mainsail", "/usr/share/nginx/mainsail", "/opt/mainsail"],
 }
 
+# First match wins. "On / Off" goes first: C5_MISC_PURGE_LINE_ON is a switch, not a filament macro.
 RULES = [
+    ("On / Off", r"^C5_MISC_.*_(ON|OFF)$|NOTIFY_(ON|OFF)|PURGE_LINE_(ON|OFF)"),
+    ("VDS Macros", r"^C5_DRYER_"),
     ("AFC", r"AFC"),
     ("MIDI", r"MIDI"),
     ("NOZZLES", r"NOZZLE"),
     ("Motors", r"MOTOR|VREF|STEPPER"),
     ("Calibrations", r"CALIB|MESH|RESONANCE|SHAPER|VFA|SCREWS_TILT|BELTS_RESPONSES|VIBRATIONS_PROFILE|EXCITATE_AXIS|BABYSTEP|LEVEL_SAVE|CENTER_Z"),
-    ("Filament", r"FILAMENT|PURGE|TOOL_LOAD"),
-    ("Toolhead", r"TOOL_SELECT|SELECT_TOOL|UNSELECT_TOOL|CHANGE_TOOL|TOOLCHANGE"),
+    ("Filament", r"FILAMENT|PURGE|TOOL_LOAD|TOOL_UNLOAD|LOAD_SELECTED|LOAD_T[0-9]"),
+    ("Toolhead", r"TOOL_SELECT|SELECT_TOOL|UNSELECT_TOOL|CHANGE_TOOL|TOOLCHANGE|^T[0-9]+$"),
     ("Timelapse", r"TIMELAPSE|HYPERLAPSE|STREAM_DELAY"),
     ("Print", r"PRINT|CANCEL_PRINT|START_PRINT|PAUSE|RESUME|SMART_PARK|SET_PAUSE|SET_PRINT_STATS"),
-    ("System", r"CREATOR5|SCREEN_|SPEGNI_STAMPANTE"),
-    ("On / Off", r"NOTIFY_(ON|OFF)|PURGE_LINE_(ON|OFF)"),
+    ("System", r"CREATOR5|SCREEN_|SPEGNI|TUNNELED|REBOOT|SHUTDOWN"),
 ]
 RULES = [(c, re.compile(p, re.IGNORECASE)) for c, p in RULES]
+GCODE = re.compile(r"^[GM][0-9]+(\.[0-9]+)?$", re.IGNORECASE)   # M106 & co: overridden commands, not buttons
+NO_FAMILY = ("GET", "SET", "TEST", "LIST", "START", "STOP", "RUN")
+ACRONYMS = ("OC", "MPC", "MIDI", "AFC", "ACE", "WLED", "KAMP", "LED", "PID", "VDS")
+OLD_ORPHANS = "Non categorizzate"   # group written by the versions before 1.2
 
 
 def log(msg):
@@ -69,6 +78,20 @@ def find_source():
     if forced:
         return forced if os.path.isfile(forced) else None
     return next((p for p in SOURCE_CANDIDATES if os.path.isfile(p)), None)
+
+
+def klippy_socket():
+    """Klipper's socket: recreated at every Klipper (re)start, so its inode/mtime is the trigger."""
+    if os.environ.get("MI_UDS"):
+        return os.environ["MI_UDS"]
+    try:
+        with open(os.path.join(CONFIG_DIR, "moonraker.conf"), encoding="utf-8", errors="replace") as f:
+            m = re.search(r"^klippy_uds_address\s*[:=]\s*(\S+)", f.read(), re.M)
+        if m:
+            return os.path.expanduser(m.group(1))
+    except OSError:
+        pass
+    return os.path.join(os.path.dirname(CONFIG_DIR), "comms", "klippy.sock")
 
 
 def nginx_roots(name):
@@ -101,13 +124,6 @@ def http(method, path, body=None):
         return r.status, json.loads(r.read().decode("utf-8") or "null")
 
 
-def db_get(ns, key):
-    try:
-        return http("GET", "/server/database/item?namespace=%s&key=%s" % (ns, key))[1]["result"]["value"]
-    except Exception:
-        return None
-
-
 def db_post(ns, key, value):
     try:
         status = http("POST", "/server/database/item", {"namespace": ns, "key": key, "value": value})[0]
@@ -116,74 +132,219 @@ def db_post(ns, key, value):
     return status
 
 
-def object_names():
+def klippy_state():
+    """startup | ready | error | shutdown, or None when Moonraker / Klipper do not answer."""
+    try:
+        return http("GET", "/printer/info")[1]["result"]["state"]
+    except Exception:
+        return None
+
+
+def loaded_macros():
     try:
         objs = http("GET", "/printer/objects/list")[1]["result"]["objects"]
     except Exception:
         raise RuntimeError("Could not read /printer/objects/list from Moonraker")
-    return sorted(o for o in objs if isinstance(o, str))
+    return sorted({o[12:] for o in objs if isinstance(o, str) and o.startswith("gcode_macro ")})
 
 
-def macro_objects():
-    return [o[12:] for o in object_names() if o.startswith("gcode_macro ")]
-
-
-# ---------------------------------------------------------------- macro list helpers
-def has_macro(stored, name):
-    return any(isinstance(m.get("name"), str) and m["name"].lower() == name.lower() for m in stored)
-
-
-def ensure_category(src, name):
-    cats = src["categories"]
-    for c in cats:
-        if isinstance(c.get("name"), str) and c["name"].lower() == name.lower():
-            return c
-    cat = {"id": str(uuid.uuid4()), "name": name}
-    cats.append(cat)
-    if not isinstance(src.get("expanded"), list):
-        src["expanded"] = []
-    src["expanded"].append(len(cats))
-    return cat
-
-
-def add_macro(src, cat, name):
-    src["stored"].append({"alias": "", "visible": True, "disabledWhilePrinting": True,
-                          "color": "", "categoryId": cat["id"], "name": name})
-
-
-def add_vds_macros(src):
-    acc = os.path.join(CONFIG_DIR, "printer.accessory.dryer.cfg")
-    cfg = os.path.join(CONFIG_DIR, "printer.dryer.cfg")
-    if not (os.path.isfile(acc) and os.path.isfile(cfg)):
+# ---------------------------------------------------------------- where each macro comes from
+def scan_configs(path, origin, seen):
+    """Follow the [include]s from printer.cfg like Klipper does; origin[MACRO] = file that defines it."""
+    real = os.path.realpath(path)
+    if real in seen:
         return
-    with open(cfg, encoding="utf-8", errors="replace") as f:
-        names = re.findall(r"^\[gcode_macro (C5_DRYER_\w+)\]", f.read(), re.M)
-    if not names:
+    seen.add(real)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
+    except OSError:
         return
-    cat = ensure_category(src, "VDS Macros")
-    added = 0
-    for name in names:
-        if not has_macro(src["stored"], name):
-            add_macro(src, cat, name)
-            added += 1
-    print("  VDS Macros added: %d" % added)
-
-
-def categorize_macros(src):
-    counts = {}
-    for name in macro_objects():
-        if name.startswith("_") or has_macro(src["stored"], name):
+    for line in lines:
+        line = line.split("#", 1)[0]
+        end = line.rfind("]")
+        if not line.startswith("[") or end < 0:
             continue
-        for category, rx in RULES:
-            if rx.search(name):
-                add_macro(src, ensure_category(src, category), name)
-                counts[category] = counts.get(category, 0) + 1
-                break
-    for category, n in counts.items():
-        print("  %s: %d macros added" % (category, n))
+        head = line[1:end].strip(" \t")
+        if head.startswith("include "):
+            for g in sorted(glob.glob(os.path.join(os.path.dirname(path), head[8:].strip(" \t")))):
+                scan_configs(g, origin, seen)
+        elif head.startswith("gcode_macro "):
+            origin[head[12:].strip(" \t").upper()] = os.path.basename(path)
 
 
-# ---------------------------------------------------------------- targets
+def file_label(name):
+    """printer.power_loss.cfg -> Power Loss, _oc-plugins.cfg -> OC Plugins"""
+    if name.endswith(".cfg"):
+        name = name[:-4]
+    if name.startswith("printer."):
+        name = name[8:]
+    words = [w for w in re.split(r"[-_. ]+", name) if w]
+    label = " ".join(w.upper() if w.upper() in ACRONYMS else w[:1].upper() + w[1:] for w in words)
+    return "Misc" if label.lower() in ("", "printer", "macro", "macros", "misc") else label
+
+
+# ---------------------------------------------------------------- the plan: [(macro, category, json entry or None)]
+def make_plan(src, loaded):
+    names = [n for n in loaded if not n.startswith("_") and not GCODE.match(n)]
+    left = {n.upper(): n for n in names}
+    cats = {c["id"]: c["name"] for c in src["categories"]
+            if isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("name"), str)}
+    plan = []
+    for m in src["stored"]:
+        if not isinstance(m, dict) or not isinstance(m.get("name"), str) or not isinstance(m.get("categoryId"), str):
+            continue
+        if m["name"].upper() in left and m["categoryId"] in cats:
+            plan.append((left.pop(m["name"].upper()), cats[m["categoryId"]], m))
+    rest = []
+    for n in names:
+        if n.upper() not in left:
+            continue
+        cat = next((c for c, rx in RULES if rx.search(n)), None)
+        if cat:
+            plan.append((n, cat, None))
+        else:
+            rest.append(n)
+    origin = {}
+    scan_configs(os.path.join(CONFIG_DIR, "printer.cfg"), origin, set())
+
+    def family(n):
+        head = n.upper().split("_", 1)[0]
+        return head if "_" in n and len(head) >= 3 and head not in NO_FAMILY else None
+    fams = [family(n) for n in rest]
+    for n, f in zip(rest, fams):
+        plan.append((n, f if f and fams.count(f) >= 3 else file_label(origin.get(n.upper(), "")), None))
+    return plan
+
+
+def managed_names(plan):
+    return {c.lower() for _, c, _ in plan} | {c.lower() for c, _ in RULES}
+
+
+# ---------------------------------------------------------------- merge into what the interface has now
+# Only adds new macros and removes the ones Klipper no longer has. `known` are the macros placed by a previous
+# run: if one is missing now, the user removed it, so it stays out. force: refill the managed groups from scratch.
+def merge_mainsail(cur, src, plan, loaded, known, force, first):
+    if not isinstance(cur, dict):
+        cur = {}
+    if not isinstance(cur.get("macrogroups"), dict):
+        cur["macrogroups"] = {}
+    if first or force or "mode" not in cur:
+        cur["mode"] = "expert"
+    groups, ours = cur["macrogroups"], managed_names(plan)
+    alive = {n.upper() for n in loaded}
+
+    def label(g):
+        return g["name"] if isinstance(g, dict) and isinstance(g.get("name"), str) else ""
+
+    def items(g):
+        return g["macros"] if isinstance(g, dict) and isinstance(g.get("macros"), list) else []
+
+    def upper(m):
+        return m["name"].upper() if isinstance(m, dict) and isinstance(m.get("name"), str) else ""
+    if not any(items(g) for g in groups.values()):
+        known = set()
+    added = removed = 0
+    for gid in list(groups):
+        g = groups[gid]
+        if label(g) == OLD_ORPHANS:
+            del groups[gid]
+        elif items(g):
+            if force and label(g).lower() in ours:
+                g["macros"] = []
+                continue
+            keep = [m for m in items(g) if upper(m) in alive]
+            removed += len(g["macros"]) - len(keep)
+            if keep:
+                g["macros"] = keep
+            else:
+                del groups[gid]
+    placed = {upper(m) for g in groups.values() for m in items(g)}
+    for name, cat, _ in plan:
+        if name.upper() in placed or (not force and name.upper() in known):
+            continue
+        g = next((g for g in groups.values() if label(g).lower() == cat.lower()), None)
+        if g is None:
+            g = {"name": cat, "color": "primary", "colorCustom": "#fff",
+                 "showInStandby": True, "showInPause": True, "showInPrinting": True, "macros": []}
+            groups[str(uuid.uuid4())] = g
+        if not isinstance(g.get("macros"), list):
+            g["macros"] = []
+        pos = max([m["pos"] for m in g["macros"] if isinstance(m, dict) and isinstance(m.get("pos"), (int, float))] or [0])
+        g["macros"].append({"pos": int(pos) + 1, "name": name, "color": "group", "showInStandby": True,
+                            "showInPrinting": True, "showInPause": True})
+        placed.add(name.upper())
+        added += 1
+    if force:
+        for gid in [i for i, g in groups.items() if label(g).lower() in ours and not items(g)]:
+            del groups[gid]
+    return cur, added, removed
+
+
+def merge_fluidd(cur, src, plan, loaded, known, force, first):
+    if not isinstance(cur, dict):
+        cur = {}
+    for key in ("stored", "categories", "expanded"):
+        if not isinstance(cur.get(key), list):
+            cur[key] = []
+    ours, alive = managed_names(plan), {n.upper() for n in loaded}
+
+    def text(d, key):
+        return d[key] if isinstance(d, dict) and isinstance(d.get(key), str) else ""
+    cat_name = {text(c, "id"): text(c, "name") for c in cur["categories"]}
+    if not any(text(m, "categoryId") in cat_name for m in cur["stored"]):
+        known = set()
+    added = removed = 0
+    keep, touched = [], set()
+    for m in cur["stored"]:
+        cid = text(m, "categoryId")
+        if text(m, "name").upper() not in alive:
+            removed += 1
+            touched.add(cid)
+        elif force and cid in cat_name and cat_name[cid].lower() in ours:
+            touched.add(cid)
+        else:
+            keep.append(m)
+    cur["stored"] = keep
+    for name, cat, entry in plan:
+        old = next((m for m in cur["stored"] if text(m, "name").upper() == name.upper()), None)
+        if old is not None and text(old, "categoryId") in cat_name:
+            continue
+        if not force and name.upper() in known:
+            continue
+        c = next((c for c in cur["categories"] if text(c, "name").lower() == cat.lower()), None)
+        if c is None:
+            cid = text(entry, "categoryId")
+            c = {"id": cid if cid and cid not in cat_name else str(uuid.uuid4()), "name": cat}
+            cur["categories"].append(c)
+            cur["expanded"].append(len(cur["categories"]))
+            cat_name[c["id"]] = cat
+        if old is not None:
+            old["categoryId"] = c["id"]
+        else:
+            m = copy.deepcopy(entry) if entry else {"alias": "", "visible": True, "disabledWhilePrinting": True, "color": ""}
+            m["name"], m["categoryId"] = name, c["id"]
+            cur["stored"].append(m)
+        added += 1
+    used = {text(m, "categoryId") for m in cur["stored"]}
+    cur["categories"] = [c for c in cur["categories"] if text(c, "id") not in touched or text(c, "id") in used]
+    return cur, added, removed
+
+
+MERGE = {"fluidd": merge_fluidd, "mainsail": merge_mainsail}
+
+
+# ---------------------------------------------------------------- import
+def load_source(path):
+    if path is None:
+        return {"stored": [], "categories": []}
+    with open(path, encoding="utf-8") as f:
+        src = json.load(f)
+    if not isinstance(src, dict) or not isinstance(src.get("stored"), list) or not isinstance(src.get("categories"), list):
+        raise ValueError("Invalid Fluidd macros.json structure")
+    return src
+
+
 def backup(ns, value):
     if value is None:
         return
@@ -192,58 +353,52 @@ def backup(ns, value):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(value, f, ensure_ascii=False, indent=2)
         f.write("\n")
-    print("backup: %s" % path)
 
 
-def to_fluidd(src):
-    backup("fluidd", db_get("fluidd", "macros"))
-    print("fluidd: %d" % db_post("fluidd", "macros", src))
+def read_known(target):
+    try:
+        with open(os.path.join(DATA_DIR, "placed-%s.txt" % target), encoding="utf-8") as f:
+            return set(f.read().split())
+    except OSError:
+        return None
 
 
-def macro_group(name, entries):
-    return {"name": name, "color": "primary", "colorCustom": "#fff",
-            "showInStandby": True, "showInPause": True, "showInPrinting": True,
-            "macros": [{"pos": i + 1, "name": n, "color": "group", "showInStandby": True,
-                        "showInPrinting": True, "showInPause": True} for i, n in enumerate(entries)]}
+def write_known(target, plan):
+    path = os.path.join(DATA_DIR, "placed-%s.txt" % target)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write("".join("%s\n" % n.upper() for n, _, _ in plan))
+    os.replace(path + ".tmp", path)
 
 
-def to_mainsail(src):
-    cur = db_get("mainsail", "macros")
-    if not isinstance(cur, dict) or not cur:
-        cur = {"mode": "expert", "macrogroups": {}}
-    backup("mainsail", cur)
-    cur["mode"] = "expert"
-    if not isinstance(cur.get("macrogroups"), dict):
-        cur["macrogroups"] = {}
-    groups = cur["macrogroups"]
-    by_name = {g.get("name"): gid for gid, g in groups.items() if isinstance(g, dict)}
-
-    for cat in src["categories"]:
-        if not isinstance(cat.get("name"), str) or not isinstance(cat.get("id"), str):
-            continue
-        entries = [m["name"] for m in src["stored"] if m.get("categoryId") == cat["id"] and isinstance(m.get("name"), str)]
-        groups[by_name.get(cat["name"]) or str(uuid.uuid4())] = macro_group(cat["name"], entries)
-        print("  %s: %d macros" % (cat["name"], len(entries)))
-
-    used = {m["name"].upper() for g in groups.values() if g.get("name") != "Non categorizzate"
-            for m in g.get("macros", []) if isinstance(m.get("name"), str)}
-    orphans = [n for n in macro_objects() if n.upper() not in used and not n.startswith("_")]
-    if orphans:
-        groups[by_name.get("Non categorizzate") or str(uuid.uuid4())] = macro_group("Non categorizzate", orphans)
-        print("  Non categorizzate: %d macros" % len(orphans))
-
-    print("Total in source JSON: %d" % len(src["stored"]))
-    print("mainsail: %d" % db_post("mainsail", "macros", cur))
+def db_read(ns):
+    """Current value, or None only when Moonraker says the key does not exist (any other failure raises)."""
+    try:
+        return http("GET", "/server/database/item?namespace=%s&key=macros" % ns)[1]["result"]["value"]
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise RuntimeError("Moonraker database GET %s failed (HTTP %d)" % (ns, exc.code))
+    except Exception as exc:
+        raise RuntimeError("Moonraker database GET %s failed (%s)" % (ns, exc))
 
 
-def import_file(path, target):
-    with open(path, encoding="utf-8") as f:
-        src = json.load(f)
-    if not isinstance(src, dict) or not isinstance(src.get("stored"), list) or not isinstance(src.get("categories"), list):
-        raise ValueError("Invalid Fluidd macros.json structure")
-    add_vds_macros(src)
-    categorize_macros(src)
-    (to_fluidd if target == "fluidd" else to_mainsail)(src)
+def import_target(target, src, loaded, plan, known, force):
+    before = db_read(target)
+    after, added, removed = MERGE[target](copy.deepcopy(before), src, plan, loaded, known or set(), force, known is None)
+    if after == before:
+        return "%s: nothing to change" % target
+    backup(target, before)
+    db_post(target, "macros", after)
+    return "%s: %d macros added, %d removed%s" % (target, added, removed, " (rebuilt)" if force else "")
+
+
+def show_plan(plan):
+    cats = {}
+    for n, c, _ in plan:
+        cats.setdefault(c, []).append(n)
+    for c in cats:
+        print("%s (%d): %s" % (c, len(cats[c]), " ".join(cats[c])))
+    print("Total: %d macros in %d groups" % (len(plan), len(cats)))
 
 
 # ---------------------------------------------------------------- daemon
@@ -251,35 +406,63 @@ def force_file(target):
     return os.path.join(TMP_DIR, "opencreator-macro-importer-force-%s" % target)
 
 
-def sync_target(source, target):
-    if not web_dir(target):
-        return
-    state = os.path.join(DATA_DIR, "last-successful-%s.json" % target)
-    snap = os.path.join(DATA_DIR, ".candidate-%s.json" % target)
-    forced = os.path.exists(force_file(target))
-    if not forced and os.path.isfile(state) and filecmp.cmp(source, state, shallow=False):
-        return
+def stamp(path):
     try:
-        shutil.copyfile(source, snap)
-        if not filecmp.cmp(source, snap, shallow=False):
-            log("Source changed while being copied; retrying next cycle.")
-            os.unlink(snap)
+        st = os.stat(path) if path else None
+    except OSError:
+        st = None
+    return (st.st_ino, st.st_mtime_ns, st.st_size) if st else None
+
+
+class Monitor:
+    """tick() costs a few stat() calls. Configs and Moonraker are read only after a trigger: Klipper (re)started,
+    macros.json changed, force requested, or the monitor itself just started."""
+
+    def __init__(self):
+        self.last = None
+        self.todo = set()
+        self.note = None
+
+    def say_once(self, msg):
+        if msg != self.note:
+            log(msg)
+        self.note = msg
+
+    def tick(self):
+        targets = [t for t in TARGETS if web_dir(t)]
+        source = find_source()
+        now = (stamp(klippy_socket()), source, stamp(source))
+        forced = {t for t in targets if os.path.exists(force_file(t))}
+        if now != self.last:
+            self.last = now
+            self.todo = set(targets)
+            self.note = None
+        self.todo |= forced
+        if not self.todo or now[0] is None:      # no socket: Klipper is not running here
             return
-    except OSError as exc:
-        log("Could not snapshot source for %s: %s" % (target, exc))
-        return
-    log("Detected new/changed macros.json; importing to %s." % target)
-    try:
-        import_file(snap, target)
-    except Exception as exc:
-        log("ERROR: %s" % exc)
-        log("Import to %s failed; previous baseline preserved." % target)
-        os.unlink(snap)
-        return
-    os.replace(snap, state)
-    if forced and os.path.exists(force_file(target)):
-        os.unlink(force_file(target))
-    log("Import to %s completed; saved comparison baseline." % target)
+        state = klippy_state()
+        if state in ("error", "shutdown"):       # only a restart gets out of these: wait for the next socket
+            self.say_once("Klipper is in %s state; waiting for its next start." % state)
+            self.todo = set()
+            return
+        if state != "ready":
+            return
+        try:
+            src, loaded = load_source(source), loaded_macros()
+            plan = make_plan(src, loaded)
+        except Exception as exc:
+            self.say_once("ERROR: %s; will retry." % exc)
+            return
+        for t in sorted(self.todo):
+            try:
+                log(import_target(t, src, loaded, plan, read_known(t), t in forced))
+                write_known(t, plan)
+            except Exception as exc:
+                self.say_once("ERROR: %s; will retry." % exc)
+                continue
+            if t in forced:
+                os.unlink(force_file(t))
+            self.todo.discard(t)
 
 
 def daemon():
@@ -293,20 +476,10 @@ def daemon():
     stop = []
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.append(1))
-    log("Monitor started; polling interval: %ds" % INTERVAL)
-    last = None
+    log("Monitor started; waiting for Klipper starts on %s" % klippy_socket())
+    mon = Monitor()
     while not stop:
-        source = find_source()
-        if source is None:
-            if last != "missing":
-                log("Source macros.json not found; waiting. Put it in %s" % SOURCE_CANDIDATES[1])
-            last = "missing"
-        else:
-            if last != source:
-                log("Source: %s" % source)
-            last = source
-            for target in TARGETS:
-                sync_target(source, target)
+        mon.tick()
         for _ in range(INTERVAL):
             if stop:
                 break
@@ -321,7 +494,15 @@ def main(argv):
         return daemon()
     if cmd == "import" and len(argv) == 4 and argv[3] in TARGETS:
         try:
-            import_file(argv[2], argv[3])
+            src, loaded = load_source(argv[2]), loaded_macros()
+            print(import_target(argv[3], src, loaded, make_plan(src, loaded), None, False))
+        except Exception as exc:
+            print("ERROR: %s" % exc, file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "plan" and len(argv) <= 3:
+        try:
+            show_plan(make_plan(load_source(argv[2] if len(argv) == 3 else find_source()), loaded_macros()))
         except Exception as exc:
             print("ERROR: %s" % exc, file=sys.stderr)
             return 1
@@ -330,12 +511,14 @@ def main(argv):
         for t in TARGETS:
             if web_dir(t):
                 open(force_file(t), "w").close()
-                print("Forced import requested for %s." % t)
+                print("Rebuild requested for %s." % t)
         return 0
     if cmd == "where":
         print("moonraker :", MOONRAKER)
-        print("source    :", find_source() or "NOT FOUND (looked in: %s)" % ", ".join(SOURCE_CANDIDATES))
+        print("source    :", find_source() or "none, optional (looked in: %s)" % ", ".join(SOURCE_CANDIDATES))
         print("config dir:", CONFIG_DIR)
+        sock = klippy_socket()
+        print("klippy    :", sock, "" if os.path.exists(sock) else "(NOT FOUND)")
         for t in TARGETS:
             print("%-10s:" % t, web_dir(t) or "not installed")
         return 0

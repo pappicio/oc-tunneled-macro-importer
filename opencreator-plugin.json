@@ -1,8 +1,8 @@
 {
   "id": "oc-tunneled-macro-importer",
   "name": "OC Tunneled Macro Importer",
-  "version": "1.0.0",
-  "description": "Tunneled only: monitors a Fluidd macros.json and imports the macros into Fluidd and/or Mainsail on the SBC, with automatic categories.",
+  "version": "1.2.0",
+  "description": "Tunneled only: groups the Klipper macros in the Fluidd and/or Mainsail of the SBC by category, when Klipper restarts or macros.json changes. Keeps your own changes.",
   "author": "pappicio",
   "homepage": "https://github.com/pappicio/oc-tunneled-macro-importer",
   "startup": [

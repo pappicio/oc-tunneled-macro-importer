@@ -1,26 +1,57 @@
 # OC Tunneled Macro Importer
 
 SBC (tunneled mode) version of OpenCreator Macro Importer, in Python (standard library only, Python 3.7+).
-It watches a Fluidd-format `macros.json` and imports it into the Fluidd and/or Mainsail installed on the SBC,
-adding the `C5_DRYER_*` macros and sorting the other Klipper macros into categories (same rules as the SoC version).
+It groups the Klipper macros in the Fluidd and/or Mainsail installed on the SBC, with the same logic as the SoC version.
 
 Install on the SBC (as normal user): `oc-plugin install https://github.com/pappicio/oc-tunneled-macro-importer`
+
+## How it works
+
+The macros shown are the ones Klipper has loaded, found by following the `[include]`s from `printer.cfg`. Files that
+nothing includes are ignored. `macros.json` only suggests the category (and alias) of the macros it knows; the ones it
+lists that Klipper does not have are skipped.
+
+**When it runs.** Every 10 seconds it only checks whether Klipper's socket or `macros.json` changed (a few `stat()`
+calls: no config is read, Moonraker is not contacted). It works once, and only after:
+
+- a Klipper start or restart (the socket is recreated every time);
+- a change of `macros.json`, for example after an OpenCreator update;
+- its own start, or a forced rebuild.
+
+It then waits for Klipper to be `ready`. If Klipper stops in error, it sleeps until the next start.
+
+**Groups**, in this order:
+
+1. the category in `macros.json`;
+2. rules on the name (On / Off, VDS Macros, AFC, MIDI, NOZZLES, Motors, Calibrations, Filament, Toolhead, Timelapse, Print, System);
+3. families: 3 or more remaining macros with the same first word (`WLED_ON`, `WLED_OFF`, `WLED_TOGGLE` -> WLED);
+4. the file that defines them (`printer.power_loss_recovery.cfg` -> Power Loss Recovery).
+
+Macros starting with `_` and overridden G-code commands (`M106`, `G29`...) are left out.
+
+**Your changes are kept.** It adds new macros and removes the ones that no longer exist. Colors, order, groups of your
+own and macros you moved stay as they are, and a macro you deleted from a group does not come back. Only a forced
+rebuild refills the automatic groups from scratch. Every write is preceded by a backup in `data/backups/`.
 
 ## Where it looks
 
 | What | Looked for in (first found wins) |
 |---|---|
-| Source `macros.json` | `$OC_PLUGIN_DATA/macros.json`, `~/printer_data/config/macros.json`, `~/printer_data/macros.json` |
+| `macros.json` (optional) | `$OC_PLUGIN_DATA/macros.json`, `~/printer_data/config/macros.json`, `~/printer_data/macros.json` |
 | Fluidd / Mainsail | `~/fluidd`, `~/mainsail`, `/var/www/...`, `/usr/share/nginx/...`, `root` lines of the nginx config |
 | Klipper config | `$OC_CONFIG_DIR`, else `~/printer_data/config` |
+| Klipper socket | `klippy_uds_address` in `moonraker.conf`, else `~/printer_data/comms/klippy.sock` |
 | Moonraker | `$OC_MOONRAKER_URL`, else `http://127.0.0.1:7125` |
 
-Override with `MI_SOURCE`, `MI_FLUIDD_DIR`, `MI_MAINSAIL_DIR`, `MI_CONFIG_DIR`, `MI_MOONRAKER_URL`, `MI_INTERVAL`.
+Override with `MI_SOURCE`, `MI_UDS`, `MI_FLUIDD_DIR`, `MI_MAINSAIL_DIR`, `MI_CONFIG_DIR`, `MI_MOONRAKER_URL`, `MI_INTERVAL`.
 
 ## Commands
 
     python3 scripts/macro_importer.py where    # show the paths it uses
-    python3 scripts/macro_importer.py force    # new import into every installed interface
+    python3 scripts/macro_importer.py plan     # show the groups, write nothing
+    python3 scripts/macro_importer.py force    # forced rebuild of the automatic groups
     oc-plugin logs oc-tunneled-macro-importer
 
-Backups of what it replaces: `<data>/backups/`. Baselines: `<data>/last-successful-*.json`.
+## Tests
+
+    python3 -I tests/run.py python3 scripts/macro_importer.py
