@@ -3,6 +3,9 @@
 SBC (tunneled mode) version of OpenCreator Macro Importer, in Python (standard library only, Python 3.7+).
 It groups the Klipper macros in the Fluidd and/or Mainsail installed on the SBC, with the same logic as the SoC version.
 
+> **Disclaimer:** use this plugin at your own risk. The author takes no responsibility for any damage to the printer,
+> to prints, to property or to people caused by using it.
+
 Install on the SBC (as normal user): `oc-plugin install https://github.com/pappicio/oc-tunneled-macro-importer`
 
 ## How it works
