@@ -1,4 +1,9 @@
 #!/bin/sh
+if [ -d /usr/data/opencreator ]; then
+    echo "ERROR: this is the printer, and this plugin is for the SBC."
+    echo "On the printer: oc-plugin install https://github.com/pappicio/opencreator_macro_importer"
+    exit 1
+fi
 set -eu
 PLUGIN_DIR=${OC_PLUGIN_DIR:-$(CDPATH= cd -- "$(dirname "$0")" && pwd)}
 # Other side (SoC / SBC), mDNS, API Server and Mode Monitor: asks, and installs only what is missing. Never fatal.
