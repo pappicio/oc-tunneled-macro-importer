@@ -66,6 +66,11 @@ RULES = [(c, re.compile(p, re.IGNORECASE)) for c, p in RULES]
 GCODE = re.compile(r"^[GM][0-9]+(\.[0-9]+)?$", re.IGNORECASE)   # M106 & co: overridden commands, not buttons
 NO_FAMILY = ("GET", "SET", "TEST", "LIST", "START", "STOP", "RUN")
 ACRONYMS = ("OC", "MPC", "MIDI", "AFC", "ACE", "WLED", "KAMP", "LED", "PID", "VDS")
+# The switches between modes and screens: together in System on both machines, whichever plugin brings them
+SWITCHES = re.compile(r"^(TUNNELED_MODE|SOC_MODE|SCREEN_(GRUMPY|HELIX|HAPPY))$", re.IGNORECASE)
+# Folders of the config with the files of the plugins (oc-plugin, API Server, Mode Monitor, notifier): a group for each plugin
+PLUGIN_FOLDERS = ("plugins", "api-server", "mode-monitor", "notifier")
+REBUILD = "2"                       # when the way of grouping changes: the automatic groups are made again, once
 OLD_ORPHANS = "Non categorizzate"   # group written by the versions before 1.2
 
 
@@ -151,7 +156,7 @@ def loaded_macros():
 
 # ---------------------------------------------------------------- where each macro comes from
 def scan_configs(path, origin, seen):
-    """Follow the [include]s from printer.cfg like Klipper does; origin[MACRO] = file that defines it."""
+    """Follow the [include]s from printer.cfg like Klipper does; origin[MACRO] = path of the file that defines it."""
     real = os.path.realpath(path)
     if real in seen:
         return
@@ -171,11 +176,12 @@ def scan_configs(path, origin, seen):
             for g in sorted(glob.glob(os.path.join(os.path.dirname(path), head[8:].strip(" \t")))):
                 scan_configs(g, origin, seen)
         elif head.startswith("gcode_macro "):
-            origin[head[12:].strip(" \t").upper()] = os.path.basename(path)
+            origin[head[12:].strip(" \t").upper()] = path
 
 
 def file_label(name):
     """printer.power_loss.cfg -> Power Loss, _oc-plugins.cfg -> OC Plugins"""
+    name = os.path.basename(name)
     if name.endswith(".cfg"):
         name = name[:-4]
     if name.startswith("printer."):
@@ -183,6 +189,22 @@ def file_label(name):
     words = [w for w in re.split(r"[-_. ]+", name) if w]
     label = " ".join(w.upper() if w.upper() in ACRONYMS else w[:1].upper() + w[1:] for w in words)
     return "Misc" if label.lower() in ("", "printer", "macro", "macros", "misc") else label
+
+
+def plugin_label(path):
+    """.../plugins/oc-tunneled-wled.cfg -> WLED, the same on both machines. None: not a file of a plugin."""
+    if os.path.basename(os.path.dirname(path)) not in PLUGIN_FOLDERS:
+        return None
+    words = file_label(path).split(" ")
+    while len(words) > 1 and words[0].lower() in ("oc", "opencreator", "tunneled"):
+        words = words[1:]
+    label = " ".join(words)
+    return "OC Plugins" if label == "Plugins" else label
+
+
+def family(n):
+    head = n.upper().split("_", 1)[0]
+    return head if "_" in n and len(head) >= 3 and head not in NO_FAMILY else None
 
 
 # ---------------------------------------------------------------- the plan: [(macro, category, json entry or None)]
@@ -197,29 +219,32 @@ def make_plan(src, loaded):
             continue
         if m["name"].upper() in left and m["categoryId"] in cats:
             plan.append((left.pop(m["name"].upper()), cats[m["categoryId"]], m))
-    rest = []
+    origin, rest = {}, []
+    scan_configs(os.path.join(CONFIG_DIR, "printer.cfg"), origin, set())
     for n in names:
         if n.upper() not in left:
             continue
-        cat = next((c for c, rx in RULES if rx.search(n)), None)
+        cat = "System" if SWITCHES.search(n) else plugin_label(origin.get(n.upper(), "")) or next((c for c, rx in RULES if rx.search(n)), None)
         if cat:
             plan.append((n, cat, None))
         else:
             rest.append(n)
-    origin = {}
-    scan_configs(os.path.join(CONFIG_DIR, "printer.cfg"), origin, set())
-
-    def family(n):
-        head = n.upper().split("_", 1)[0]
-        return head if "_" in n and len(head) >= 3 and head not in NO_FAMILY else None
     fams = [family(n) for n in rest]
     for n, f in zip(rest, fams):
         plan.append((n, f if f and fams.count(f) >= 3 else file_label(origin.get(n.upper(), "")), None))
-    return plan
+    return Plan(plan, {file_label(origin.get(n.upper(), "")) for n in names} | {f for f in map(family, names) if f} | {"My Printer"})
 
 
-def managed_names(plan):
-    return {c.lower() for _, c, _ in plan} | {c.lower() for c, _ in RULES}
+class Plan(list):
+    """before: the names of the groups that the versions before 1.3 could have made for these macros"""
+
+    def __init__(self, items, before):
+        super().__init__(items)
+        self.before = before
+
+
+def managed_names(plan, force):
+    return {c.lower() for _, c, _ in plan} | {c.lower() for c, _ in RULES} | ({c.lower() for c in plan.before} if force else set())
 
 
 # ---------------------------------------------------------------- merge into what the interface has now
@@ -232,7 +257,7 @@ def merge_mainsail(cur, src, plan, loaded, known, force, first):
         cur["macrogroups"] = {}
     if first or force or "mode" not in cur:
         cur["mode"] = "expert"
-    groups, ours = cur["macrogroups"], managed_names(plan)
+    groups, ours = cur["macrogroups"], managed_names(plan, force)
     alive = {n.upper() for n in loaded}
 
     def label(g):
@@ -288,7 +313,7 @@ def merge_fluidd(cur, src, plan, loaded, known, force, first):
     for key in ("stored", "categories", "expanded"):
         if not isinstance(cur.get(key), list):
             cur[key] = []
-    ours, alive = managed_names(plan), {n.upper() for n in loaded}
+    ours, alive = managed_names(plan, force), {n.upper() for n in loaded}
 
     def text(d, key):
         return d[key] if isinstance(d, dict) and isinstance(d.get(key), str) else ""
@@ -402,6 +427,19 @@ def show_plan(plan):
     print("Total: %d macros in %d groups" % (len(plan), len(cats)))
 
 
+def rebuilt_file(target):
+    return os.path.join(DATA_DIR, "rebuilt-%s.txt" % target)
+
+
+def must_rebuild(target):
+    """The groups here are of a version that made them in another way."""
+    try:
+        with open(rebuilt_file(target), encoding="utf-8") as f:
+            return f.read().strip() != REBUILD
+    except OSError:
+        return True
+
+
 # ---------------------------------------------------------------- daemon
 def force_file(target):
     return os.path.join(TMP_DIR, "opencreator-macro-importer-force-%s" % target)
@@ -456,8 +494,12 @@ class Monitor:
             return
         for t in sorted(self.todo):
             try:
-                log(import_target(t, src, loaded, plan, read_known(t), t in forced))
+                known = read_known(t)
+                again = t in forced or (known is not None and must_rebuild(t))
+                log(import_target(t, src, loaded, plan, known, again))
                 write_known(t, plan)
+                with open(rebuilt_file(t), "w", encoding="utf-8") as f:
+                    f.write(REBUILD + "\n")
             except Exception as exc:
                 self.say_once("ERROR: %s; will retry." % exc)
                 continue

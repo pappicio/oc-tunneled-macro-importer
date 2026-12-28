@@ -95,6 +95,42 @@ try:
     check('backups written', len(os.listdir(P('backups'))) >= 2)
     mon.terminate(); check('stops on SIGTERM', mon.wait(5) == 0); mon = None
     os.unlink(P('source.json')); check('works without macros.json', 'JSON_ONE' in run('plan').stdout)
+
+    # the files of the plugins: a group for each one, linked files too; the switches in System
+    os.makedirs(P('repo')); os.makedirs(P('cfg/api-server')); os.makedirs(P('cfg/mode-monitor'))
+    put('repo/wled.cfg', macro('LIGHT_ON', 'WLED_PRINT_NOW')); os.symlink(P('repo/wled.cfg'), P('cfg/plugins/oc-tunneled-wled.cfg'))
+    put('repo/index.cfg', '[include api-server/*.cfg]\n[include mode-monitor/*.cfg]\n'); put('cfg/printer.cfg', open(P('cfg/printer.cfg')).read() + '[include all.cfg]\n')
+    os.symlink(P('repo/index.cfg'), P('cfg/all.cfg'))
+    put('cfg/api-server/api-server.cfg', macro('TUNNELED_MODE')); put('cfg/api-server/oc-midi.cfg', macro('PLAY_SONG', 'STOP_ALL'))
+    put('cfg/mode-monitor/mode-monitor.cfg', macro('SOC_MODE', 'SCREEN_HAPPY', 'MONITOR_HELLO'))
+    extra = ['LIGHT_ON', 'WLED_PRINT_NOW', 'TUNNELED_MODE', 'PLAY_SONG', 'STOP_ALL', 'SOC_MODE', 'SCREEN_HAPPY', 'MONITOR_HELLO']
+    put('objects', '\n'.join(loaded + extra)); got = {}
+    for line in run('plan').stdout.splitlines():
+        if '): ' in line: got[line.split(' (')[0]] = line.split('): ')[1].split()
+    check('plugins: a group with the name of the plugin', got.get('MIDI') == ['PLAY_SONG', 'STOP_ALL'] and got.get('Mode Monitor') == ['MONITOR_HELLO']
+          and {'LIGHT_ON', 'WLED_PRINT_NOW'} <= set(got.get('WLED', [])), got)
+    check('switches in System', got.get('System') == ['SCREEN_HAPPY', 'SOC_MODE', 'TUNNELED_MODE'], got)
+
+    # update from 1.2: the automatic groups again from scratch, once; then only additions
+    def old(names): return {'color': 'x', 'macros': [{'pos': i, 'name': n} for i, n in enumerate(names)]}
+    put('db.json', json.dumps({'mainsail': {'macros': {'mode': 'expert', 'macrogroups': {
+        'a': dict(old(['PAUSE', 'WLED_PRINT_NOW']), name='Print'), 'b': dict(old(['LIGHT_ON', 'PLAY_SONG', 'SOC_MODE']), name='My Printer'),
+        'c': dict(old(['MONITOR_HELLO']), name='Monitor'), 'd': dict(old(['LONELY']), name='My own')}}}, 'fluidd': {'macros': {
+        'stored': [{'name': 'PLAY_SONG', 'categoryId': 'k'}, {'name': 'LONELY', 'categoryId': 'z'}], 'expanded': [], 'categories': [{'id': 'k', 'name': 'My Printer'}, {'id': 'z', 'name': 'My own'}]}}}))
+    for t in ('fluidd', 'mainsail'):
+        put('data/placed-%s.txt' % t, '\n'.join(loaded + extra))
+        if os.path.exists(P('data/rebuilt-%s.txt' % t)): os.unlink(P('data/rebuilt-%s.txt' % t))
+    restart(); mon = subprocess.Popen(CMD + ['daemon'], env=env, stdout=log, stderr=log); time.sleep(3); g = groups(); f = fluidd()
+    check('update: all in the new groups, own group kept', g.get('My own') == ['LONELY'] and 'Monitor' not in g and 'My Printer' not in g
+          and g.get('MIDI') == ['PLAY_SONG', 'STOP_ALL'] and 'WLED_PRINT_NOW' in g['WLED'] and g['Print'] == ['PAUSE'], g)
+    check('update: fluidd too', f.get('PLAY_SONG') == 'MIDI' and f.get('LONELY') == 'My own' and f.get('SOC_MODE') == 'System', f)
+    check('no macro twice', len(sum(g.values(), [])) == len(set(sum(g.values(), []))), g)
+    d = db(); gs = d['mainsail']['macros']['macrogroups']
+    for x in gs.values(): x['macros'] = [m for m in x['macros'] if m['name'] != 'PLAY_SONG']
+    next(x for x in gs.values() if x['name'] == 'My own')['macros'].append({'pos': 9, 'name': 'PLAY_SONG'}); put('db.json', json.dumps(d))
+    put('cfg/api-server/oc-midi.cfg', macro('PLAY_SONG', 'STOP_ALL', 'NEW_SONG')); put('objects', '\n'.join(loaded + extra + ['NEW_SONG']))
+    restart(); time.sleep(2.5); g = groups()
+    check('after it, only additions', g['MIDI'] == ['STOP_ALL', 'NEW_SONG'] and 'PLAY_SONG' in g['My own'], g)
 finally:
     if bad: print(open(P('log')).read())
     if mon: mon.kill()

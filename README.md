@@ -26,15 +26,19 @@ It then waits for Klipper to be `ready`. If Klipper stops in error, it sleeps un
 **Groups**, in this order:
 
 1. the category in `macros.json`;
-2. rules on the name (On / Off, VDS Macros, AFC, MIDI, NOZZLES, Motors, Calibrations, Filament, Toolhead, Timelapse, Print, System);
-3. families: 3 or more remaining macros with the same first word (`WLED_ON`, `WLED_OFF`, `WLED_TOGGLE` -> WLED);
-4. the file that defines them (`printer.power_loss_recovery.cfg` -> Power Loss Recovery).
+2. the switches (`TUNNELED_MODE`, `SOC_MODE`, `SCREEN_...`) in System, and the macros in the files of the plugins (folders
+   `plugins/`, `api-server/`, `mode-monitor/`, `notifier/` of the config) in a group with the name of the plugin, the same
+   on both machines: `oc-tunneled-wled.cfg` -> WLED;
+3. rules on the name (On / Off, VDS Macros, AFC, MIDI, NOZZLES, Motors, Calibrations, Filament, Toolhead, Timelapse, Print, System);
+4. families: 3 or more remaining macros with the same first word (`WLED_ON`, `WLED_OFF`, `WLED_TOGGLE` -> WLED);
+5. the file that defines them (`printer.power_loss_recovery.cfg` -> Power Loss Recovery).
 
 Macros starting with `_` and overridden G-code commands (`M106`, `G29`...) are left out.
 
 **Your changes are kept.** It adds new macros and removes the ones that no longer exist. Colors, order, groups of your
 own and macros you moved stay as they are, and a macro you deleted from a group does not come back. Only a forced
 rebuild refills the automatic groups from scratch. Every write is preceded by a backup in `data/backups/`.
+The update to 1.3.0 does that rebuild by itself, once, because the groups of the plugins are new.
 
 ## Where it looks
 
