@@ -6,7 +6,7 @@ if [ -d /usr/data/opencreator ]; then
 fi
 set -eu
 PLUGIN_DIR=${OC_PLUGIN_DIR:-$(CDPATH= cd -- "$(dirname "$0")" && pwd)}
-# Other side (SoC / SBC), mDNS, API Server and Mode Monitor: asks, and installs only what is missing. Never fatal.
+# Other side (SoC / SBC), API Server and Mode Monitor: asks, and installs only what is missing. Never fatal.
 sh "$PLUGIN_DIR/scripts/oc-peer.sh" sbc "${1:-}" || true
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required."; exit 1; }
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))' || { echo "ERROR: Python 3.7 or newer is required."; exit 1; }
