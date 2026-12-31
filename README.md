@@ -82,8 +82,8 @@ For itself, this plugin also installs or checks:
 
 - **At install** it asks the IP address of the Creator (suggested when `opencreatorsoc.local` answers), user `[opencreator]`,
   SSH port `[22]` and password.
-- What is already there is never touched. The password goes to `ssh` only and is not stored.
-- **An update** asks for the other machine only if something is missing there.
+- What is already there is updated only when its repository has a newer version; its settings stay. The password goes to `ssh` only and is not stored.
+- **An update** asks for the other machine only if something is missing there or too old.
 - If the other machine is off or the password is wrong, this plugin is installed all the same.
 - During a print nothing of this is installed. To run the check later, from the plugin folder: `sh scripts/oc-peer.sh`
 - **Uninstalling** removes only this plugin, never the ones in the table.
